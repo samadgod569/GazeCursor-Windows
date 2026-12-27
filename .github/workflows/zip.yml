@@ -1,0 +1,42 @@
+name: Unzip
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+  actions: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob dotglob nocaseglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then echo "No zip, nothing to do."; exit 0; fi
+          if [ ${#zips[@]} -gt 1 ]; then echo "Upload only one zip."; exit 1; fi
+
+          # Unzip somewhere else first, so a broken zip deletes nothing
+          tmp="$RUNNER_TEMP/new"
+          unzip -q "${zips[0]}" -d "$tmp"
+          rm -rf "$tmp/__MACOSX"
+          items=("$tmp"/*)
+          if [ ${#items[@]} -eq 1 ] && [ -d "${items[0]}" ] && [ "$(basename "${items[0]}")" != ".github" ]; then
+            src="${items[0]}"
+          else
+            src="$tmp"
+          fi
+          if [ ! -f "$src/gazecursor.py" ]; then echo "gazecursor.py not in zip, stopping."; exit 1; fi
+
+          # GitHub does not let a workflow change workflow files
+          rm -rf "$src/.github" "$src/.git"
+
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -a "$src"/. .
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Replace code from zip"
+          git push
+          gh workflow run build.yml --ref "$GITHUB_REF_NAME"
