@@ -10,10 +10,10 @@ MODEL = os.path.join(HOME, "face_landmarker.task")
 CONFIG = os.path.join(HOME, "config.json")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
-DEFAULTS = dict(camera=0, sensitivity=1.0, smoothing=0.7, blink=True, blink_ms=250,
+DEFAULTS = dict(camera=0, sensitivity=1.0, smoothing=0.7, blink=True, blink_ms=220,
                 dwell=False, dwell_ms=1200, model=None)
-GRID = [(x, y) for row, y in enumerate((.15, .383, .617, .85))
-        for x in (.12, .373, .627, .88)[::1 if row % 2 == 0 else -1]]
+GRID = [(x, y) for row, y in enumerate((.08, .36, .64, .92))
+        for x in (.07, .285, .5, .715, .93)[::1 if row % 2 == 0 else -1]]
 CLOSED = 0.13
 
 # ---------- gaze math (ported from the Android app) ----------
@@ -77,16 +77,6 @@ def fit_robust(X, Y, ids, size):
     w = np.array([min(1.0, max((2 * scale / max(err[t], 1)) ** 2, .05)) for t in ids])
     return fit(X, Y, lam, cols, w), err
 
-class OneEuro:
-    def __init__(self): self.x = None
-    def __call__(self, x, t, smoothing):
-        if self.x is None: self.x, self.dx, self.t = x, 0.0, t; return x
-        dt = max(t - self.t, 1e-3); self.t = t
-        alpha = lambda cut: 1 / (1 + 1 / (2 * math.pi * cut * dt))
-        self.dx += alpha(3.0) * ((x - self.x) / dt - self.dx)
-        self.x += alpha(2.2 - 1.9 * smoothing + 14 * abs(self.dx)) * (x - self.x)
-        return self.x
-
 # ---------- camera + face tracking thread ----------
 class Tracker(threading.Thread):
     def __init__(self, camera):
@@ -145,7 +135,7 @@ class App:
         self.slider(box, "Sensitivity", "sensitivity", .5, 1.5)
         self.slider(box, "Smoothing", "smoothing", 0, 1)
         self.check(box, "Blink to click", "blink")
-        self.slider(box, "Blink length (ms)", "blink_ms", 150, 600)
+        self.slider(box, "Blink length (ms)", "blink_ms", 120, 600)
         self.check(box, "Dwell to click (hold your gaze still)", "dwell")
         self.slider(box, "Dwell time (ms)", "dwell_ms", 600, 2500)
         self.slider(box, "Camera number (restart camera)", "camera", 0, 3)
@@ -176,8 +166,9 @@ class App:
         return np.array((self.u32.GetSystemMetrics(0), self.u32.GetSystemMetrics(1)), float)
 
     def reset_motion(self):
-        self.recent, self.history = deque(maxlen=3), deque(maxlen=60)
-        self.fx, self.fy = OneEuro(), OneEuro()
+        self.recent, self.history = deque(maxlen=9), deque(maxlen=90)
+        self.opens, self.last_open = deque(maxlen=150), deque(maxlen=5)
+        self.held, self.squint_at, self.hold_until = None, None, 0
         self.closed_at = self.dwell_at = self.anchor = self.centering = None
         self.set_to, self.yield_until, self.toggled = None, 0, False
 
@@ -217,15 +208,20 @@ class App:
     def calibrate(self):
         if not (self.tracker and self.tracker.ready): return self.status.set("Start the camera first.")
         self.close_overlay(); self.controlling = False; self.open_overlay()
-        self.cal = dict(queue=list(range(16)), i=0, data={}, got=[], at=time.monotonic(), redone=False)
+        self.cal = dict(queue=list(range(len(GRID))), i=0, data={}, got=[], opens=[], at=time.monotonic(), redone=False)
 
-    def calibration_step(self, f, usable, now):
+    def calibration_step(self, f, openness, usable, now):
         c = self.cal; t = c["queue"][c["i"]]
-        self.dot(*GRID[t], f"Look at the dot  {c['i']+1}/{len(c['queue'])}   (Esc cancels)")
+        self.dot(*GRID[t], f"Look at the dot  {c['i']+1}/{len(c['queue'])}   (Esc cancels)\nKeep your head still")
+        left = max(0, 1 - len(c["got"]) / 45); w, h = self.screen()
+        x, y = GRID[t][0] * w, GRID[t][1] * h; r = 18 + 30 * left   # ring shrinks as it records
+        self.canvas.create_oval(x-r, y-r, x+r, y+r, outline="#22d3ee", width=2)
         if now - c["at"] < 1.2: return
-        if usable: c["got"].append(f)
-        if len(c["got"]) < 30:
-            if now - c["at"] > 12:
+        typical = np.median(c["opens"]) if c["opens"] else openness
+        if usable and openness > .65 * typical:      # skip blinks
+            c["got"].append(f); c["opens"].append(openness)
+        if len(c["got"]) < 45:
+            if now - c["at"] > 15:
                 self.close_overlay(); self.status.set("Calibration failed: face the camera in better light.")
             return
         got = np.array(c["got"])
@@ -259,36 +255,66 @@ class App:
         self.u32.mouse_event(2, 0, 0, 0, 0); self.u32.mouse_event(4, 0, 0, 0, 0)
 
     def control_step(self, f, openness, usable, now):
-        if openness < CLOSED:                       # eyes closed: freeze pointer, time the blink
-            self.closed_at = self.closed_at or now
+        # thresholds follow YOUR normal eye opening, not a fixed number
+        base = np.percentile(self.opens, 70) if len(self.opens) >= 10 else .28
+        shut = max(.08, .55 * base)
+        dropping = openness < .75 * base or (
+            len(self.last_open) == 5 and openness < .84 * np.median(self.last_open))
+        self.last_open.append(openness)
+        if openness >= shut: self.opens.append(openness)
+        if openness < shut:                         # eyes closed: freeze, time the blink
+            if not self.closed_at:
+                self.closed_at = now
+                if not self.squint_at or now - self.squint_at > .5: self.squint_at = now
             if now - self.closed_at >= 2 and not self.toggled:
                 self.paused, self.toggled = not self.paused, True
                 ctypes.windll.kernel32.Beep(500 if self.paused else 900, 200)
+            self.dwell_at = None
             return
         if self.closed_at:
-            length = (now - self.closed_at) * 1000; start = self.closed_at
-            self.closed_at, self.toggled = None, False
-            if self.cfg["blink"] and not self.paused and self.cfg["blink_ms"] <= length <= 900:
-                before = [p for t, p in self.history if t <= start - .1]
-                if before: self.u32.SetCursorPos(*before[-1]); self.set_to = before[-1]; self.click()
-                return
+            if openness < .7 * base: return          # still opening
+            length = (now - self.closed_at) * 1000; start = self.squint_at
+            self.closed_at, self.squint_at, self.toggled = None, None, False
+            self.hold_until = now + .35; self.recent.clear(); self.last_open.clear()
+            if self.cfg["blink"] and not self.paused and self.cfg["blink_ms"] <= length <= 1200:
+                before = [p for t, p in self.history if t <= start - .15]
+                if before:                           # click where you looked BEFORE blinking
+                    self.u32.SetCursorPos(*before[-1]); self.set_to = before[-1]; self.click()
+                    ctypes.windll.kernel32.Beep(1200, 40)
+            return
+        if dropping:                                 # eyelids moving: don't chase them
+            self.squint_at = self.squint_at or now
+            if now - self.squint_at < .5: return
+        else:
+            self.squint_at = None
+        if now < self.hold_until: return
         if self.paused or not usable: self.dwell_at = None; return
         pt = POINT(); self.u32.GetCursorPos(ctypes.byref(pt))
         if self.set_to and math.hypot(pt.x - self.set_to[0], pt.y - self.set_to[1]) > 8:
             self.yield_until = now + 1.5            # you touched the real mouse: let it win
         self.set_to = (pt.x, pt.y)
-        if now < self.yield_until: self.dwell_at = None; return
+        if now < self.yield_until: self.dwell_at = self.held = None; return
         self.recent.append(f)
         size = self.screen()
-        p = np.clip(self.gaze(np.median(self.recent, axis=0)), 0, 1) * size
+        if len(self.recent) < 3: return
+        clip = lambda v: np.clip(self.gaze(v), 0, 1) * size
+        p = clip(np.median(self.recent, axis=0))
+        fast = clip(np.median(list(self.recent)[-3:], axis=0))
         s = self.cfg["smoothing"]
-        x = self.fx(p[0] / size[1], now, s) * size[1]; y = self.fy(p[1] / size[1], now, s) * size[1]
-        if math.hypot(x - pt.x, y - pt.y) > 1 + 3 * s:
+        radius = (.015 + .05 * s) * size[1]          # jitter inside this circle is ignored
+        if self.held is None: self.held = np.array((pt.x, pt.y), float)
+        if np.linalg.norm(fast - self.held) > 3.5 * radius:
+            self.held = fast                         # big look: jump there
+        else:
+            d = np.linalg.norm(p - self.held)
+            if d > radius: self.held = self.held + (p - self.held) * .25 * min((d - radius) / radius, 1)
+        x, y = self.held
+        if math.hypot(x - pt.x, y - pt.y) >= 2:
             self.u32.SetCursorPos(int(x), int(y))
             self.u32.GetCursorPos(ctypes.byref(pt)); self.set_to = (pt.x, pt.y)
         self.history.append((now, self.set_to))
         if not self.cfg["dwell"]: return
-        if self.anchor is None or math.dist(self.anchor, (x, y)) > 45:
+        if self.anchor is None or math.dist(self.anchor, (x, y)) > 70:
             self.anchor, self.dwell_at = (x, y), now
         elif self.dwell_at and now - self.dwell_at >= self.cfg["dwell_ms"] / 1000:
             self.click(); self.dwell_at = None      # re-arms only after you look away
@@ -310,7 +336,7 @@ class App:
             (f, openness, usable), t.latest = t.latest, None
             now = time.monotonic()
             if self.status.get().startswith("Starting"): self.status.set("Camera ready.")
-            if self.cal: self.calibration_step(f, usable, now)
+            if self.cal: self.calibration_step(f, openness, usable, now)
             elif self.centering:
                 start, got = self.centering
                 if usable and now - start > 1: got.append(self.gaze(f))
