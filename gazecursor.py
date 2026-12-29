@@ -12,13 +12,13 @@ MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
 DEFAULTS = dict(camera=0, sensitivity=1.0, smoothing=0.7, blink=True, blink_ms=220,
                 dwell=False, dwell_ms=1200, model=None)
-GRID = [(x, y) for row, y in enumerate((.08, .36, .64, .92))
-        for x in (.07, .285, .5, .715, .93)[::1 if row % 2 == 0 else -1]]
+GRID = [(x, y) for row, y in enumerate((.15, .383, .617, .85))
+        for x in (.12, .373, .627, .88)[::1 if row % 2 == 0 else -1]]
 CLOSED = 0.13
 
 # ---------- gaze math (ported from the Android app) ----------
 def features(lm, w, h):
-    """Returns ([u, v, r, yaw, pitch], openness, usable)."""
+    """Returns ([left u, v, r, right u, v, r, yaw, pitch], openness, usable)."""
     p = lambda i: np.array((lm[i].x * w, lm[i].y * h))
     eyes = []
     for left, right, up, low, iris in ((33, 133, 159, 145, 468), (362, 263, 386, 374, 473)):
@@ -33,13 +33,13 @@ def features(lm, w, h):
         opening = (p(low) - c) @ normal - top
         if opening <= 1e-3: return None, 0.0, False
         eyes.append((d @ ax / width, d @ normal / width, (d @ normal - top) / opening, opening / width))
-    u, v, r, openness = np.mean(eyes, axis=0)
+    openness = np.mean(eyes, axis=0)[3]
     face_w = abs(p(454)[0] - p(234)[0]); face_h = abs(p(152)[1] - p(10)[1])
     if face_w < 1 or face_h < 1: return None, openness, False
     yaw = (p(1)[0] - (p(454)[0] + p(234)[0]) / 2) / face_w
     pitch = (p(1)[1] - (p(152)[1] + p(10)[1]) / 2) / face_h
     usable = openness >= CLOSED and abs(yaw) <= .35 and face_w / w >= .15
-    return np.array((u, v, r, yaw, pitch)), openness, usable
+    return np.array((*eyes[0][:3], *eyes[1][:3], yaw, pitch)), openness, usable
 
 MODELS = ([0, 1, 2, 7, 8], [0, 1, 2, 4, 5, 6, 7, 8], list(range(9)))
 
@@ -65,17 +65,51 @@ def fit_robust(X, Y, ids, size):
     best = None
     for cols in MODELS:
         for lam in (.02, .1, .4):
-            err = {}
+            err, held = {}, np.zeros_like(Y, dtype=float)
             for t in np.unique(ids):
                 tr = ids != t
                 m = fit(X[tr], Y[tr], lam, cols, np.ones(tr.sum()))
-                err[t] = np.linalg.norm((predict(m, X[~tr]) - Y[~tr]) * size, axis=1).mean()
+                held[~tr] = predict(m, X[~tr])
+                err[t] = np.linalg.norm((held[~tr] - Y[~tr]) * size, axis=1).mean()
             score = np.mean(sorted(err.values())[:-1])
-            if best is None or score < best[0]: best = (score, lam, cols, err)
-    _, lam, cols, err = best
+            if best is None or score < best[0]: best = (score, lam, cols, err, held)
+    _, lam, cols, err, held = best
     scale = max(np.median(list(err.values())), .08 * size[0])
     w = np.array([min(1.0, max((2 * scale / max(err[t], 1)) ** 2, .05)) for t in ids])
-    return fit(X, Y, lam, cols, w), err
+    return fit(X, Y, lam, cols, w), err, held
+
+def view(F, eye):
+    """5 inputs for the mapping: eye 0 = left, 1 = right, None = both averaged."""
+    F = np.atleast_2d(F)
+    e = (F[:, :3] + F[:, 3:6]) / 2 if eye is None else F[:, 3*eye:3*eye+3]
+    return np.hstack((e, F[:, 6:8]))
+
+def fit_eyes(F, Y, ids, size):
+    """Try every way of using the eyes. Returns (model, {dot: px}, {method: px})."""
+    one = {e: fit_robust(view(F, e), Y, ids, size) for e in (None, 0, 1)}
+    px = lambda p: np.linalg.norm((p - Y) * size, axis=1)
+    mean = lambda p: np.mean([px(p)[ids == t].mean() for t in np.unique(ids)])
+    w = np.array([1 / max(mean(one[e][2]), 1) ** 2 for e in (0, 1)]); w /= w.sum()
+    options = {"both averaged": ([(None, 1.0)], one[None][2]),
+               "each eye separate": ([(0, w[0]), (1, w[1])], w[0] * one[0][2] + w[1] * one[1][2]),
+               "left eye only": ([(0, 1.0)], one[0][2]),
+               "right eye only": ([(1, 1.0)], one[1][2])}
+    scores = {k: mean(v[1]) for k, v in options.items()}
+    name = min(scores, key=scores.get)
+    if scores[name] > .95 * scores["both averaged"]: name = "both averaged"   # switch only if clearly better
+    parts, held = options[name]
+    model = dict(mode=name, parts=[[e, float(k), one[e][0]] for e, k in parts])
+    return model, {t: px(held)[ids == t].mean() for t in np.unique(ids)}, scores
+
+class OneEuro:
+    def __init__(self): self.x = None
+    def __call__(self, x, t, smoothing):
+        if self.x is None: self.x, self.dx, self.t = x, 0.0, t; return x
+        dt = max(t - self.t, 1e-3); self.t = t
+        alpha = lambda cut: 1 / (1 + 1 / (2 * math.pi * cut * dt))
+        self.dx += alpha(3.0) * ((x - self.x) / dt - self.dx)
+        self.x += alpha(2.2 - 1.9 * smoothing + 14 * abs(self.dx)) * (x - self.x)
+        return self.x
 
 # ---------- camera + face tracking thread ----------
 class Tracker(threading.Thread):
@@ -166,11 +200,12 @@ class App:
         return np.array((self.u32.GetSystemMetrics(0), self.u32.GetSystemMetrics(1)), float)
 
     def reset_motion(self):
-        self.recent, self.history = deque(maxlen=9), deque(maxlen=90)
-        self.opens, self.last_open = deque(maxlen=150), deque(maxlen=5)
-        self.held, self.squint_at, self.hold_until = None, None, 0
+        self.recent, self.history = deque(maxlen=3), deque(maxlen=90)
+        self.fx, self.fy = OneEuro(), OneEuro()
         self.closed_at = self.dwell_at = self.anchor = self.centering = None
         self.set_to, self.yield_until, self.toggled = None, 0, False
+        self.opens, self.last_open = deque(maxlen=150), deque(maxlen=5)
+        self.squint_at, self.hold_until = None, 0
 
     def toggle_camera(self):
         if self.tracker: return self.stop_camera("Camera stopped.")
@@ -208,37 +243,32 @@ class App:
     def calibrate(self):
         if not (self.tracker and self.tracker.ready): return self.status.set("Start the camera first.")
         self.close_overlay(); self.controlling = False; self.open_overlay()
-        self.cal = dict(queue=list(range(len(GRID))), i=0, data={}, got=[], opens=[], at=time.monotonic(), redone=False)
+        self.cal = dict(queue=list(range(16)), i=0, data={}, got=[], at=time.monotonic(), redone=False)
 
-    def calibration_step(self, f, openness, usable, now):
+    def calibration_step(self, f, usable, now):
         c = self.cal; t = c["queue"][c["i"]]
-        self.dot(*GRID[t], f"Look at the dot  {c['i']+1}/{len(c['queue'])}   (Esc cancels)\nKeep your head still")
-        left = max(0, 1 - len(c["got"]) / 45); w, h = self.screen()
-        x, y = GRID[t][0] * w, GRID[t][1] * h; r = 18 + 30 * left   # ring shrinks as it records
-        self.canvas.create_oval(x-r, y-r, x+r, y+r, outline="#22d3ee", width=2)
+        self.dot(*GRID[t], f"Look at the dot  {c['i']+1}/{len(c['queue'])}   (Esc cancels)")
         if now - c["at"] < 1.2: return
-        typical = np.median(c["opens"]) if c["opens"] else openness
-        if usable and openness > .65 * typical:      # skip blinks
-            c["got"].append(f); c["opens"].append(openness)
-        if len(c["got"]) < 45:
-            if now - c["at"] > 15:
+        if usable: c["got"].append(f)
+        if len(c["got"]) < 30:
+            if now - c["at"] > 12:
                 self.close_overlay(); self.status.set("Calibration failed: face the camera in better light.")
             return
         got = np.array(c["got"])
         mad = np.maximum(np.median(abs(got - np.median(got, 0)), 0) * 1.48, .004)
-        c["data"][t] = got[(abs(got - np.median(got, 0))[:, :2] <= 3.5 * mad[:2]).all(1)]
+        c["data"][t] = got[(abs(got - np.median(got, 0))[:, [0, 1, 3, 4]] <= 3.5 * mad[[0, 1, 3, 4]]).all(1)]
         c.update(i=c["i"] + 1, got=[], at=now)
         if c["i"] < len(c["queue"]): return
         X = np.vstack(list(c["data"].values()))
         ids = np.concatenate([[k] * len(v) for k, v in c["data"].items()])
-        model, err = fit_robust(X, np.array([GRID[k] for k in ids]), ids, self.screen())
+        model, err, scores = fit_eyes(X, np.array([GRID[k] for k in ids]), ids, self.screen())
         limit = max(2.5 * np.median(list(err.values())), .15 * self.screen()[0])
         bad = sorted((k for k in err if err[k] > limit), key=err.get)[-2:]
         if bad and not c["redone"]:
             c["redone"] = True; c["queue"] += [int(k) for k in bad]; return
         self.cfg["model"] = model; self.drift[:] = 0; self.save(); self.close_overlay()
-        self.status.set(f"Calibrated. Typical error about {np.mean(list(err.values())):.0f} px. "
-                        "Now turn on mouse control.")
+        self.status.set(f"Calibrated using {model['mode']}. Errors: "
+                        + ", ".join(f"{k} {v:.0f} px" for k, v in scores.items()))
 
     def recenter(self):
         if not (self.tracker and self.tracker.ready and self.cfg["model"]):
@@ -248,7 +278,9 @@ class App:
         self.centering = (time.monotonic(), [])
 
     def gaze(self, f):
-        p = predict(self.cfg["model"], f)[0]
+        m = self.cfg["model"]
+        parts = m.get("parts", [[None, 1.0, m]])          # old calibrations still work
+        p = sum(k * predict(sub, view(f, e))[0] for e, k, sub in parts)
         return .5 + (p - .5) * self.cfg["sensitivity"] + self.drift
 
     def click(self):
@@ -293,28 +325,18 @@ class App:
         if self.set_to and math.hypot(pt.x - self.set_to[0], pt.y - self.set_to[1]) > 8:
             self.yield_until = now + 1.5            # you touched the real mouse: let it win
         self.set_to = (pt.x, pt.y)
-        if now < self.yield_until: self.dwell_at = self.held = None; return
+        if now < self.yield_until: self.dwell_at = None; return
         self.recent.append(f)
         size = self.screen()
-        if len(self.recent) < 3: return
-        clip = lambda v: np.clip(self.gaze(v), 0, 1) * size
-        p = clip(np.median(self.recent, axis=0))
-        fast = clip(np.median(list(self.recent)[-3:], axis=0))
+        p = np.clip(self.gaze(np.median(self.recent, axis=0)), 0, 1) * size
         s = self.cfg["smoothing"]
-        radius = (.015 + .05 * s) * size[1]          # jitter inside this circle is ignored
-        if self.held is None: self.held = np.array((pt.x, pt.y), float)
-        if np.linalg.norm(fast - self.held) > 3.5 * radius:
-            self.held = fast                         # big look: jump there
-        else:
-            d = np.linalg.norm(p - self.held)
-            if d > radius: self.held = self.held + (p - self.held) * .25 * min((d - radius) / radius, 1)
-        x, y = self.held
-        if math.hypot(x - pt.x, y - pt.y) >= 2:
+        x = self.fx(p[0] / size[1], now, s) * size[1]; y = self.fy(p[1] / size[1], now, s) * size[1]
+        if math.hypot(x - pt.x, y - pt.y) > 1 + 3 * s:
             self.u32.SetCursorPos(int(x), int(y))
             self.u32.GetCursorPos(ctypes.byref(pt)); self.set_to = (pt.x, pt.y)
         self.history.append((now, self.set_to))
         if not self.cfg["dwell"]: return
-        if self.anchor is None or math.dist(self.anchor, (x, y)) > 70:
+        if self.anchor is None or math.dist(self.anchor, (x, y)) > 45:
             self.anchor, self.dwell_at = (x, y), now
         elif self.dwell_at and now - self.dwell_at >= self.cfg["dwell_ms"] / 1000:
             self.click(); self.dwell_at = None      # re-arms only after you look away
@@ -336,7 +358,7 @@ class App:
             (f, openness, usable), t.latest = t.latest, None
             now = time.monotonic()
             if self.status.get().startswith("Starting"): self.status.set("Camera ready.")
-            if self.cal: self.calibration_step(f, openness, usable, now)
+            if self.cal: self.calibration_step(f, usable, now)
             elif self.centering:
                 start, got = self.centering
                 if usable and now - start > 1: got.append(self.gaze(f))
