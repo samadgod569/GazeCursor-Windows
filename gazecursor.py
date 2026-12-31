@@ -4,6 +4,13 @@ import tkinter as tk
 from collections import deque
 from tkinter import ttk
 import numpy as np
+from onboarding import Onboarding
+from ui import UI
+import profiles
+import theme
+from magnet import Magnet
+from keyboard import Keyboard
+from actions import Actions
 
 HOME = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "GazeCursor")
 MODEL = os.path.join(HOME, "face_landmarker.task")
@@ -11,7 +18,8 @@ CONFIG = os.path.join(HOME, "config.json")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
 DEFAULTS = dict(camera=0, sensitivity=1.0, smoothing=0.7, blink=True, blink_ms=220,
-                dwell=False, dwell_ms=1200, model=None)
+                dwell=False, dwell_ms=1200, model=None, dark=False, filtering=True, magnetic=False, keyboard=True,
+                click_menu=True, act_blink="menu", act_long="none", act_dwell="menu")
 GRID = [(x, y) for row, y in enumerate((.15, .383, .617, .85))
         for x in (.12, .373, .627, .88)[::1 if row % 2 == 0 else -1]]
 CLOSED = 0.13
@@ -102,13 +110,24 @@ def fit_eyes(F, Y, ids, size):
     return model, {t: px(held)[ids == t].mean() for t in np.unique(ids)}, scores
 
 class OneEuro:
+    """One Euro Filter (Casiez et al., 2012) on a 2D point: heavy smoothing while your
+    gaze is still, light smoothing while it moves."""
+    BETA, D_CUTOFF = 3.0, 1.0      # higher BETA = less lag, more jitter
+
     def __init__(self): self.x = None
-    def __call__(self, x, t, smoothing):
-        if self.x is None: self.x, self.dx, self.t = x, 0.0, t; return x
+
+    def __call__(self, raw, t, smoothing):
+        raw = np.asarray(raw, float)
+        if self.x is None:
+            self.x, self.raw, self.dx, self.t = raw, raw, np.zeros(2), t
+            return self.x
         dt = max(t - self.t, 1e-3); self.t = t
         alpha = lambda cut: 1 / (1 + 1 / (2 * math.pi * cut * dt))
-        self.dx += alpha(3.0) * ((x - self.x) / dt - self.dx)
-        self.x += alpha(2.2 - 1.9 * smoothing + 14 * abs(self.dx)) * (x - self.x)
+        # speed comes from raw samples; measuring from the lagging output overstates it
+        self.dx = self.dx + alpha(self.D_CUTOFF) * ((raw - self.raw) / dt - self.dx)
+        self.raw = raw
+        min_cutoff = 1.5 - 1.3 * smoothing
+        self.x = self.x + alpha(min_cutoff + self.BETA * math.hypot(*self.dx)) * (raw - self.x)
         return self.x
 
 # ---------- camera + face tracking thread ----------
@@ -149,42 +168,37 @@ class Tracker(threading.Thread):
 
 # ---------- app ----------
 class App:
-    def __init__(self, root):
+    def __init__(self, root, profile):
         self.root, self.u32 = root, ctypes.windll.user32
         self.cfg = dict(DEFAULTS)
         try:
             with open(CONFIG) as f: self.cfg.update(json.load(f))
         except (OSError, ValueError): pass
+        self.profile = profile
+        self.magnet = Magnet()
+        self.keyboard = Keyboard(root)
+        self.actions = Actions(self)
+        self.cfg["model"] = profile.get("model", self.cfg["model"])   # calibration belongs to the person
         self.tracker = self.overlay = self.cal = None
         self.controlling = self.paused = False
         self.drift = np.zeros(2); self.keys = set()
         self.reset_motion()
         root.title("GazeCursor"); root.resizable(False, False)
-        box = ttk.Frame(root, padding=16); box.pack()
-        self.status = tk.StringVar(value="1. Start camera   2. Calibrate   3. Control mouse")
-        ttk.Label(box, textvariable=self.status, wraplength=360).pack(anchor="w", pady=(0, 10))
-        for text, cmd in (("Start / stop camera", self.toggle_camera), ("Calibrate", self.calibrate),
-                          ("Control mouse on / off", self.toggle_control), ("Recenter", self.recenter)):
-            ttk.Button(box, text=text, command=cmd).pack(fill="x", pady=2)
-        self.slider(box, "Sensitivity", "sensitivity", .5, 1.5)
-        self.slider(box, "Smoothing", "smoothing", 0, 1)
-        self.check(box, "Blink to click", "blink")
-        self.slider(box, "Blink length (ms)", "blink_ms", 120, 600)
-        self.check(box, "Dwell to click (hold your gaze still)", "dwell")
-        self.slider(box, "Dwell time (ms)", "dwell_ms", 600, 2500)
-        self.slider(box, "Camera number (restart camera)", "camera", 0, 3)
-        ttk.Label(box, text="Ctrl+Alt+P pause · Ctrl+Alt+R recenter · Ctrl+Alt+Q stop\n"
-                  "Eyes closed 2 seconds = pause / resume", foreground="gray").pack(anchor="w", pady=(10, 0))
+        self.want_calibration = self.want_control = self.resume = False
+        self.start_text = tk.StringVar(value="Start")
+        self.status = tk.StringVar(value="")
+        self.ui = UI(self, HOME, profile)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.tick()
 
     def slider(self, box, text, key, lo, hi):
         whole = isinstance(DEFAULTS[key], int)
-        label = ttk.Label(box)
+        row = ttk.Frame(box); row.pack(fill="x", pady=(8, 2))
+        ttk.Label(row, text=text).pack(side="left")
+        label = ttk.Label(row, foreground="#8a8a8a"); label.pack(side="right")
         def change(value):
             self.cfg[key] = int(float(value)) if whole else round(float(value), 2)
-            label.config(text=f"{text}: {self.cfg[key]}")
-        label.pack(anchor="w", pady=(8, 0))
+            label.config(text=str(self.cfg[key]))
         ttk.Scale(box, from_=lo, to=hi, value=self.cfg[key], command=change).pack(fill="x")
         change(self.cfg[key])
 
@@ -195,17 +209,66 @@ class App:
 
     def save(self):
         with open(CONFIG, "w") as f: json.dump(self.cfg, f)
+        self.profile["model"] = self.cfg["model"]
+        profiles.update(HOME, self.profile)
+
+    def switch(self, profile):
+        self.stop_camera(""); self.save()
+        profiles.select(HOME, profile["id"]); self.use(profile)
+
+    def use(self, profile):
+        self.profile = self.ui.profile = profile
+        self.cfg["model"] = profile.get("model"); self.drift[:] = 0
+        self.ui.view = "main"; self.ui.build()
+
+    def new_profile(self):
+        self.stop_camera(""); self.save(); self.add_screen()
+
+    def delete_profile(self):
+        self.stop_camera(""); profiles.delete(HOME, self.profile)
+        remaining = profiles.active(HOME)
+        if remaining: self.use(remaining)
+        else: self.add_screen()
+
+    def set_head(self, on):
+        """Head movement changes what calibration means, so the old one is removed."""
+        self.stop_camera("Calibration removed. Please calibrate again.")
+        self.profile["head"] = on
+        self.cfg["model"] = None; self.drift[:] = 0; self.save()
+        self.ui.view = "main"; self.ui.build()
+
+    def add_screen(self):
+        self.ui.hide()
+        def done(profile):
+            self.root.protocol("WM_DELETE_WINDOW", self.close)
+            self.use(profile)
+        # closing the window here must not write a deleted profile back
+        self.root.protocol("WM_DELETE_WINDOW", self.root.destroy)
+        Onboarding(self.root, HOME, done, self.cfg["dark"], adding=True)
 
     def screen(self):
         return np.array((self.u32.GetSystemMetrics(0), self.u32.GetSystemMetrics(1)), float)
 
     def reset_motion(self):
         self.recent, self.history = deque(maxlen=3), deque(maxlen=90)
-        self.fx, self.fy = OneEuro(), OneEuro()
+        self.filter = OneEuro()
         self.closed_at = self.dwell_at = self.anchor = self.centering = None
         self.set_to, self.yield_until, self.toggled = None, 0, False
         self.opens, self.last_open = deque(maxlen=150), deque(maxlen=5)
         self.squint_at, self.hold_until = None, 0
+
+    def start_stop(self):
+        if self.controlling or self.want_control: return self.stop_camera("Stopped.")
+        if self.overlay: return
+        if self.tracker and self.tracker.ready: return self.toggle_control()
+        self.want_control = True
+        if not self.tracker: self.toggle_camera()
+
+    def begin_calibration(self):
+        self.want_control, self.resume = False, self.controlling
+        if self.tracker and self.tracker.ready: return self.calibrate()
+        self.want_calibration = True
+        if not self.tracker: self.toggle_camera()
 
     def toggle_camera(self):
         if self.tracker: return self.stop_camera("Camera stopped.")
@@ -213,6 +276,7 @@ class App:
         self.status.set("Starting camera… (first run downloads the face model)")
 
     def stop_camera(self, message):
+        self.want_calibration = self.want_control = False
         if self.tracker: self.tracker.stop.set()
         self.tracker, self.controlling = None, False
         self.close_overlay(); self.status.set(message)
@@ -223,11 +287,10 @@ class App:
         self.controlling, self.paused = not self.controlling, False
         self.reset_motion()
         self.status.set("Your eyes now control the mouse." if self.controlling else "Mouse control off.")
-        if self.controlling: self.root.iconify()
 
     def open_overlay(self):
         self.overlay = tk.Toplevel(self.root); self.overlay.attributes("-fullscreen", True, "-topmost", True)
-        self.canvas = tk.Canvas(self.overlay, bg="#0f172a", highlightthickness=0); self.canvas.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(self.overlay, bg="#000000", highlightthickness=0); self.canvas.pack(fill="both", expand=True)
         self.overlay.bind("<Escape>", lambda e: self.close_overlay()); self.overlay.focus_force()
 
     def close_overlay(self):
@@ -237,7 +300,7 @@ class App:
     def dot(self, x, y, text):
         w, h = self.screen(); self.canvas.delete("all")
         self.canvas.create_oval(x*w-18, y*h-18, x*w+18, y*h+18, outline="white", width=3)
-        self.canvas.create_oval(x*w-6, y*h-6, x*w+6, y*h+6, fill="#22d3ee", outline="")
+        self.canvas.create_oval(x*w-6, y*h-6, x*w+6, y*h+6, fill="white", outline="")
         self.canvas.create_text(w/2, h*.5 if y != .5 else h*.6, text=text, fill="white", font=("Segoe UI", 16))
 
     def calibrate(self):
@@ -247,8 +310,9 @@ class App:
 
     def calibration_step(self, f, usable, now):
         c = self.cal; t = c["queue"][c["i"]]
-        self.dot(*GRID[t], f"Look at the dot  {c['i']+1}/{len(c['queue'])}   (Esc cancels)")
-        if now - c["at"] < 1.2: return
+        self.dot(*GRID[t], f"{'Turn your head and eyes to' if self.profile.get('head') else 'Look at'} the dot  "
+                 f"{c['i']+1}/{len(c['queue'])}   (Esc cancels)")
+        if now - c["at"] < (1.8 if self.profile.get("head") else 1.2): return   # heads move slower
         if usable: c["got"].append(f)
         if len(c["got"]) < 30:
             if now - c["at"] > 12:
@@ -267,6 +331,9 @@ class App:
         if bad and not c["redone"]:
             c["redone"] = True; c["queue"] += [int(k) for k in bad]; return
         self.cfg["model"] = model; self.drift[:] = 0; self.save(); self.close_overlay()
+        if not self.ui.calibrated: self.ui.build()
+        if self.resume:
+            self.resume = False; self.toggle_control()
         self.status.set(f"Calibrated using {model['mode']}. Errors: "
                         + ", ".join(f"{k} {v:.0f} px" for k, v in scores.items()))
 
@@ -308,11 +375,14 @@ class App:
             length = (now - self.closed_at) * 1000; start = self.squint_at
             self.closed_at, self.squint_at, self.toggled = None, None, False
             self.hold_until = now + .35; self.recent.clear(); self.last_open.clear()
-            if self.cfg["blink"] and not self.paused and self.cfg["blink_ms"] <= length <= 1200:
+            if self.cfg["blink"] and not self.paused and self.cfg["blink_ms"] <= length <= 1800:
+                long_at = max(700, self.cfg["blink_ms"] + 200)
+                kind = "long" if length >= long_at and self.cfg["act_long"] != "none" else "blink"
+                if kind == "blink" and length > 1200: return
                 before = [p for t, p in self.history if t <= start - .15]
                 if before:                           # click where you looked BEFORE blinking
-                    self.u32.SetCursorPos(*before[-1]); self.set_to = before[-1]; self.click()
-                    ctypes.windll.kernel32.Beep(1200, 40)
+                    self.u32.SetCursorPos(*before[-1]); self.set_to = before[-1]
+                    if self.actions.gesture(kind, *before[-1]): ctypes.windll.kernel32.Beep(1200, 40)
             return
         if dropping:                                 # eyelids moving: don't chase them
             self.squint_at = self.squint_at or now
@@ -328,10 +398,24 @@ class App:
         if now < self.yield_until: self.dwell_at = None; return
         self.recent.append(f)
         size = self.screen()
-        p = np.clip(self.gaze(np.median(self.recent, axis=0)), 0, 1) * size
+        on = self.cfg["filtering"]        # off: newest frame only, no filter, no dead zone
+        p = np.clip(self.gaze(np.median(self.recent, axis=0) if on else f), 0, 1) * size
         s = self.cfg["smoothing"]
-        x = self.fx(p[0] / size[1], now, s) * size[1]; y = self.fy(p[1] / size[1], now, s) * size[1]
-        if math.hypot(x - pt.x, y - pt.y) > 1 + 3 * s:
+        x, y = self.filter(p / size[1], now, s) * size[1] if on else p
+        if not on: self.filter = OneEuro()    # start fresh when turned back on
+        scroll = self.actions.scroll
+        if scroll:                                   # cursor stays put while you scroll
+            self.actions.step_scroll(y, size[1], now)
+            self.history.append((now, self.set_to))
+            back = scroll[2] and math.dist(scroll[:2], (x, y)) < .08 * size[1]
+            if not (back and self.cfg["dwell"]): self.dwell_at = None
+            elif not self.dwell_at: self.dwell_at = now
+            elif now - self.dwell_at >= self.cfg["dwell_ms"] / 1000:
+                self.actions.scroll = self.dwell_at = self.anchor = None
+            return
+        if self.cfg["magnetic"]:
+            x, y = self.magnet.apply(x, y, size[1])
+        if math.hypot(x - pt.x, y - pt.y) > (1 + 3 * s if on else 0):
             self.u32.SetCursorPos(int(x), int(y))
             self.u32.GetCursorPos(ctypes.byref(pt)); self.set_to = (pt.x, pt.y)
         self.history.append((now, self.set_to))
@@ -339,7 +423,7 @@ class App:
         if self.anchor is None or math.dist(self.anchor, (x, y)) > 45:
             self.anchor, self.dwell_at = (x, y), now
         elif self.dwell_at and now - self.dwell_at >= self.cfg["dwell_ms"] / 1000:
-            self.click(); self.dwell_at = None      # re-arms only after you look away
+            self.actions.gesture("dwell", *self.set_to); self.dwell_at = None      # re-arms only after you look away
 
     def hotkeys(self):
         down = lambda k: self.u32.GetAsyncKeyState(k) & 0x8000
@@ -358,7 +442,11 @@ class App:
             (f, openness, usable), t.latest = t.latest, None
             now = time.monotonic()
             if self.status.get().startswith("Starting"): self.status.set("Camera ready.")
-            if self.cal: self.calibration_step(f, usable, now)
+            if self.want_control:
+                self.want_control = False; self.toggle_control()
+            elif self.want_calibration:
+                self.want_calibration = False; self.calibrate()
+            elif self.cal: self.calibration_step(f, usable, now)
             elif self.centering:
                 start, got = self.centering
                 if usable and now - start > 1: got.append(self.gaze(f))
@@ -366,6 +454,10 @@ class App:
                     self.drift = np.clip(self.drift + .5 - np.median(got, 0), -.15, .15); self.close_overlay()
                 elif now - start > 6: self.close_overlay()
             elif self.controlling: self.control_step(f, openness, usable, now)
+        self.start_text.set("Stop" if self.controlling or self.want_control else "Start")
+        self.ui.set_running(self.controlling)
+        self.actions.sync(self.controlling)
+        self.keyboard.sync(self.controlling and self.cfg["keyboard"])
         self.root.after(10, self.tick)
 
     def close(self):
@@ -377,4 +469,11 @@ class POINT(ctypes.Structure):
 if __name__ == "__main__":
     os.makedirs(HOME, exist_ok=True)
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    root = tk.Tk(); App(root); root.mainloop()
+    root = tk.Tk()
+    theme.icon(root)
+    try:
+        with open(CONFIG) as f: dark = bool(json.load(f).get("dark"))
+    except (OSError, ValueError, AttributeError):
+        dark = False
+    Onboarding(root, HOME, lambda profile: App(root, profile), dark)
+    root.mainloop()
